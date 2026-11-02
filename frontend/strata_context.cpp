@@ -13,6 +13,7 @@
 #include "literals.hpp"
 #include "picture_cache.hpp"
 
+#include "server-chat.h"
 #include "server-common.h"
 #include "server-task.h"
 #include "server-queue.h"
@@ -102,6 +103,72 @@ static std::FILE * open_unique_temp_file(const char * prefix, std::string & out_
     out_path = buf.data();
     return f;
 #endif
+}
+
+// Codex keeps malformed arguments alongside the parse error. Object-based templates
+// need valid JSON even for these failed calls. Keep the error in the model's history.
+void normalize_failed_calls(json & input) {
+    std::set<std::string> failed;
+    for (size_t i = input.size(); i > 0; --i) {
+        auto & item = input.at(i - 1);
+        if (!item.contains("call_id") || !item.at("call_id").is_string() || !item.contains("type")) continue;
+        const auto id = item.at("call_id").get<std::string>();
+        if (item.at("type") == "function_call_output" && item.contains("output")) {
+            const auto & output = item.at("output");
+            const auto & text = output.is_array() && !output.empty() && output.front().contains("text")
+                ? output.front().at("text") : output;
+            if (text.is_string() && text.get<std::string>().starts_with("failed to parse function arguments:")) {
+                failed.insert(id);
+            }
+        } else if (item.at("type") == "function_call" && failed.erase(id) && item.contains("arguments")) {
+            auto & args = item.at("arguments");
+            if (args.is_string() && json::parse_no_throw(args.get<std::string>()).is_discarded()) {
+                args = "{}";
+            }
+        }
+    }
+}
+
+// llama.cpp converts input_image in user messages but only accepts text in function_call_output.
+// Use its multimodal conversion, then restore the tool role before rendering the chat template.
+json responses_to_chat(json request) {
+    if (!request.contains("input") || !request.at("input").is_array()) {
+        return server_chat_convert_responses_to_chatcmpl(request);
+    }
+
+    normalize_failed_calls(request.at("input"));
+
+    // Count user turns, not all messages: the converter can merge adjacent assistant items.
+    std::map<size_t, json> tool_ids;
+    size_t user = 0;
+    for (auto & item : request.at("input")) {
+        if (!item.is_object()) continue;
+        if (item.contains("role") && item.at("role") == "user") {
+            ++user;
+        } else if (item.contains("type") && item.at("type") == "function_call_output" &&
+                   item.contains("call_id") && item.at("call_id").is_string() &&
+                   item.contains("output") && item.at("output").is_array()) {
+            auto & parts = item.at("output");
+            if (std::none_of(parts.begin(), parts.end(), [](const json & part) {
+                return part.contains("type") && part.at("type") == "input_image";
+            })) continue;
+
+            tool_ids.emplace(user++, item.at("call_id"));
+            item = {{"role", "user"}, {"content", std::move(parts)}};
+        }
+    }
+
+    json body = server_chat_convert_responses_to_chatcmpl(request);
+    if (tool_ids.empty()) return body;
+    user = 0;
+    for (auto & msg : body.at("messages")) {
+        if (msg.at("role") != "user") continue;
+        if (auto it = tool_ids.find(user++); it != tool_ids.end()) {
+            msg["role"] = "tool";
+            msg["tool_call_id"] = it->second;
+        }
+    }
+    return body;
 }
 
 // Hy4's template accepts three effort strings (Strata terminal/serve/hy4_dialect.py).
@@ -1959,6 +2026,14 @@ void strata_context::init_routes(server_http_context & http) {
         return I->handle_completions(req, body_parsed, files, TASK_RESPONSE_TYPE_OAI_CHAT, plain);
     };
 
+    auto post_responses_oai = [I, parse_chat](const server_http_req & req) {
+        std::vector<raw_buffer> files;
+        std::vector<std::pair<size_t, size_t>> plain;
+        json body = responses_to_chat(json::parse(req.body));
+        json body_parsed = parse_chat(body, files, plain);
+        return I->handle_completions(req, body_parsed, files, TASK_RESPONSE_TYPE_OAI_RESP, plain);
+    };
+
     auto post_completions_oai = [I](const server_http_req & req) {
         std::vector<raw_buffer> files;
         const json body = json::parse(req.body);
@@ -2034,6 +2109,8 @@ void strata_context::init_routes(server_http_context & http) {
     http.post("/v1/completions",      ex_wrapper(post_completions_oai));
     http.post("/chat/completions",    ex_wrapper(post_chat_completions));
     http.post("/v1/chat/completions", ex_wrapper(post_chat_completions));
+    http.post("/responses",           ex_wrapper(post_responses_oai));
+    http.post("/v1/responses",        ex_wrapper(post_responses_oai));
     http.post("/tokenize",            ex_wrapper(post_tokenize));
     http.post("/detokenize",          ex_wrapper(post_detokenize));
     http.post("/apply-template",      ex_wrapper(post_apply_template));

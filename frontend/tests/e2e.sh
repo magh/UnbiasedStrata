@@ -56,6 +56,14 @@ check $([ "$finish" = stop ] && echo 0 || echo 1) "stream finish_reason stop"
 last=$(echo "$s" | grep '^data: {' | tail -1 | sed 's/^data: //')
 check $([ "$(echo "$last" | j 'd["usage"]["completion_tokens"]')" = 4 ] && [ "$(echo "$last" | j 'len(d["choices"])')" = 0 ] && echo 0 || echo 1) "stream last chunk: usage.completion_tokens 4, empty choices"
 
+# OpenAI Responses API (Codex uses it): plain and streamed
+r=$(curl -s "$URL/v1/responses" -H 'content-type: application/json' -d '{"model":"fake","input":"Say hello","max_output_tokens":32}')
+check $([ "$(echo "$r" | j '[c["text"] for o in d["output"] if o["type"] == "message" for c in o["content"]][0]')" = "Hello, world!" ] && echo 0 || echo 1) "responses output text: $(echo "$r" | j '{"status": d.get("status"), "usage": d.get("usage")}')"
+s=$(curl -s -N "$URL/v1/responses" -H 'content-type: application/json' -d '{"model":"fake","stream":true,"input":"Say hello","max_output_tokens":32}')
+joined=$(echo "$s" | grep '^data: {' | sed 's/^data: //' | python3 -c 'import json,sys; print("".join(e.get("delta", "") for e in map(json.loads, sys.stdin) if e.get("type") == "response.output_text.delta"), end="")')
+check $([ "$joined" = "Hello, world!" ] && echo 0 || echo 1) "responses stream deltas join to the content"
+check $(echo "$s" | grep -q 'response.completed' && echo 0 || echo 1) "responses stream ends with response.completed"
+
 # a client that disconnects mid-stream: the engine is told to stop and the next request is clean. The fake engine
 # reads its env once at start, so this needs a second server whose engine streams a long reply slowly (token 9707,
 # "Hello": a raw byte token would not survive the chat parser on the follow-up request).
@@ -86,6 +94,13 @@ IMG=$(mktemp "${TMPDIR:-/tmp}/us2-e2e-img-XXXXXX")
 img=$(curl -s -o "$IMG" -w '%{http_code}' "$URL/v1/chat/completions" -H 'content-type: application/json' -d '{"model":"fake","messages":[{"role":"user","content":[{"type":"text","text":"what is this"},{"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgo="}}]}]}')
 # llama.cpp raises this as a runtime error, which its ex_wrapper maps to 500 (llama-server answers the same)
 check $([ "$img" = 400 ] || [ "$img" = 500 ] || [ "$img" = 501 ] && grep -qi "image" "$IMG" && curl -s "$URL/health" | grep -q '"status":"ok"' && echo 0 || echo 1) "image without --mmproj -> $img: $(j 'd["error"]["message"]' < "$IMG" | cut -c1-80); server alive"
+# Codex view_image returns a picture in a tool result. It must reach the same vision check as a direct image.
+tool_img=$(curl -s "$URL/v1/responses" -H 'content-type: application/json' -d '{
+  "model":"fake","input":[{"role":"user","content":"Read this screenshot"},
+  {"type":"function_call","name":"view_image","arguments":"{}","call_id":"pic"},
+  {"type":"function_call_output","call_id":"pic","output":[
+    {"type":"input_text","text":"Screenshot:"},{"type":"input_image","image_url":"data:image/png;base64,iVBORw0KGgo="}]}]}')
+check $([ "$(echo "$tool_img" | j 'd["error"]["message"]')" = "$(j 'd["error"]["message"]' < "$IMG")" ] && echo 0 || echo 1) "responses tool image reaches the vision check"
 rm -f "$IMG"
 
 # a control token's text inside a message is text (frontend/literals.hpp, USTRAT-14). The oracle: the rendered prompt
@@ -170,6 +185,27 @@ PY
 echo "$lit" | sed 's/^/     /'
 check $rc "control-token texts inside messages are text (literals)"
 check $(grep -q "control-token texts inside the messages are sent as text" "$TPL_LOG" && echo 0 || echo 1) "server logged the literals"
+
+# Codex replays a truncated call and its parse error on every subsequent turn.
+python3 - "$TPL_URL" <<'PYTEST'
+import json, sys, urllib.request
+def replay(args):
+    items = [
+        {"role": "user", "content": "Inspect the project"},
+        {"type": "function_call", "name": "exec_command", "call_id": "bad", "arguments": args},
+        {"type": "function_call", "name": "exec_command", "call_id": "good", "arguments": '{"cmd":"pwd"}'},
+        {"type": "function_call_output", "call_id": "good", "output": "/project"},
+        {"type": "function_call_output", "call_id": "bad", "output": "failed to parse function arguments: EOF while parsing an object"},
+        {"role": "user", "content": "retry"},
+    ]
+    req = urllib.request.Request(sys.argv[1] + "/v1/responses",
+                                 json.dumps({"model": "fake", "input": items, "max_output_tokens": 8}).encode(),
+                                 {"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=20) as response:
+        return json.load(response)["usage"]["input_tokens"]
+assert replay("{") == replay("{}") != replay('{"cmd":"ls -la /project"}')
+PYTEST
+check $? "responses replays failed calls without rewriting valid arguments"
 
 # The fake reply contains a four-byte character split across two vocabulary tokens.
 python3 - "$TPL_URL" <<'PYTEST'
